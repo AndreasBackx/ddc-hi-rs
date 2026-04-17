@@ -23,7 +23,6 @@
 
 pub use ddc::{Ddc, DdcHost, DdcTable, FeatureCode, TimingMessage, VcpValue, VcpValueType};
 use {
-    ddc::Edid,
     log::{trace, warn},
     std::{fmt, io, iter::FromIterator, str},
     thiserror::Error,
@@ -52,24 +51,24 @@ pub enum Error {
 /// A wrapper for the DDC backend errors.
 #[derive(Debug, Error)]
 pub enum BackendError {
-    #[cfg(feature = "has-ddc-i2c")]
+    #[cfg(feature = "ddc-i2c")]
     /// I2c error.
     #[error("i2c error: {0}")]
     I2cDeviceError(ddc_i2c::Error<io::Error>),
 
-    #[cfg(feature = "has-ddc-winapi")]
+    #[cfg(feature = "ddc-winapi")]
     /// Windows API error.
     #[error("winapi error: {0}")]
     WinApiError(<ddc_winapi::Monitor as DdcHost>::Error),
 
-    #[cfg(feature = "has-ddc-macos")]
+    #[cfg(feature = "ddc-macos")]
     /// MacOS API error.
     #[error("macOS API error: {0}")]
     MacOsError(<ddc_macos::Monitor as DdcHost>::Error),
 
     // NOTE: We use ddc-i2c instead of has-... because the latter actually means
     // ddc-i2c enabled on a Unix platform.
-    #[cfg(all(feature = "has-nvapi", feature = "ddc-i2c"))]
+    #[cfg(all(feature = "nvapi", feature = "ddc-i2c"))]
     /// Nvapi error.
     #[error("nvapi error: {0}")]
     NvapiError(ddc_i2c::Error<nvapi::Status>),
@@ -356,12 +355,16 @@ pub enum Backend {
 
 impl fmt::Display for Backend {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        write!(f, "{}", match *self {
-            Backend::I2cDevice => "i2c-dev",
-            Backend::WinApi => "winapi",
-            Backend::Nvapi => "nvapi",
-            Backend::MacOS => "macos",
-        })
+        write!(
+            f,
+            "{}",
+            match *self {
+                Backend::I2cDevice => "i2c-dev",
+                Backend::WinApi => "winapi",
+                Backend::Nvapi => "nvapi",
+                Backend::MacOS => "macos",
+            }
+        )
     }
 }
 
@@ -385,13 +388,13 @@ impl Backend {
     /// Backends not supported for the current platform will be excluded.
     pub fn values() -> &'static [Backend] {
         &[
-            #[cfg(feature = "has-ddc-i2c")]
+            #[cfg(feature = "ddc-i2c")]
             Backend::I2cDevice,
-            #[cfg(feature = "has-ddc-winapi")]
+            #[cfg(feature = "ddc-winapi")]
             Backend::WinApi,
-            #[cfg(feature = "has-nvapi")]
+            #[cfg(feature = "nvapi")]
             Backend::Nvapi,
-            #[cfg(feature = "has-ddc-macos")]
+            #[cfg(feature = "ddc-macos")]
             Backend::MacOS,
         ]
     }
@@ -420,7 +423,7 @@ impl Display {
     pub fn enumerate() -> Vec<Self> {
         let mut displays = Vec::new();
 
-        #[cfg(feature = "has-ddc-i2c")]
+        #[cfg(feature = "ddc-i2c")]
         {
             use std::os::unix::fs::MetadataExt;
 
@@ -433,9 +436,8 @@ impl Display {
                             .metadata()
                             .map(|meta| meta.rdev())
                             .unwrap_or(Default::default());
-                        let mut edid = vec![0u8; 0x100];
-                        ddc.read_edid(0, &mut edid)
-                            .map_err(|e| format!("failed to read EDID for i2c-{}: {}", id, e))?;
+                        let edid = read_direct_ddc_edid(&mut ddc, id)?;
+
                         let info = DisplayInfo::from_edid(Backend::I2cDevice, id.to_string(), edid)
                             .map_err(|e| format!("failed to parse EDID for i2c-{}: {}", id, e))?;
                         Ok(Display::new(Handle::I2cDevice(ddc), info))
@@ -451,7 +453,7 @@ impl Display {
             }
         }
 
-        #[cfg(feature = "has-ddc-winapi")]
+        #[cfg(feature = "ddc-winapi")]
         {
             if let Ok(devs) = ddc_winapi::Monitor::enumerate() {
                 displays.extend(devs.into_iter().map(|ddc| {
@@ -461,7 +463,7 @@ impl Display {
             }
         }
 
-        #[cfg(feature = "has-ddc-macos")]
+        #[cfg(feature = "ddc-macos")]
         {
             if let Ok(devs) = ddc_macos::Monitor::enumerate() {
                 displays.extend(devs.into_iter().map(|ddc| {
@@ -474,7 +476,7 @@ impl Display {
             }
         }
 
-        #[cfg(feature = "has-nvapi")]
+        #[cfg(feature = "nvapi")]
         {
             use std::rc::Rc;
 
@@ -548,19 +550,31 @@ impl Display {
     }
 }
 
+fn read_direct_ddc_edid(ddc: &mut ddc_i2c::I2cDeviceDdc, id: u64) -> Result<Vec<u8>, String> {
+    let mut edid = vec![0u8; 0x100];
+    #[cfg(target_os = "linux")]
+    let result = ddc.read_edid_with_drm_fallback(0, &mut edid);
+
+    #[cfg(not(target_os = "linux"))]
+    let result = ddc.read_edid(0, &mut edid);
+
+    result.map_err(|e| format!("failed to read EDID for i2c-{}: {}", id, e))?;
+    Ok(edid)
+}
+
 /// A handle allowing communication with a display
 pub enum Handle {
     #[doc(hidden)]
-    #[cfg(feature = "has-ddc-i2c")]
+    #[cfg(feature = "ddc-i2c")]
     I2cDevice(ddc_i2c::I2cDeviceDdc),
     #[doc(hidden)]
-    #[cfg(feature = "has-ddc-winapi")]
+    #[cfg(feature = "ddc-winapi")]
     WinApi(ddc_winapi::Monitor),
     #[doc(hidden)]
-    #[cfg(feature = "has-ddc-macos")]
+    #[cfg(feature = "ddc-macos")]
     MacOS(ddc_macos::Monitor),
     #[doc(hidden)]
-    #[cfg(feature = "has-nvapi")]
+    #[cfg(feature = "nvapi")]
     Nvapi(ddc_i2c::I2cDdc<nvapi::I2c<::std::rc::Rc<nvapi::PhysicalGpu>>>),
 }
 
@@ -576,13 +590,13 @@ impl ddc::DdcHost for Handle {
 
     fn sleep(&mut self) {
         match *self {
-            #[cfg(feature = "has-ddc-i2c")]
+            #[cfg(feature = "ddc-i2c")]
             Handle::I2cDevice(ref mut i2c) => i2c.sleep(),
-            #[cfg(feature = "has-ddc-winapi")]
+            #[cfg(feature = "ddc-winapi")]
             Handle::WinApi(ref mut monitor) => monitor.sleep(),
-            #[cfg(feature = "has-ddc-macos")]
+            #[cfg(feature = "ddc-macos")]
             Handle::MacOS(ref mut monitor) => monitor.sleep(),
-            #[cfg(feature = "has-nvapi")]
+            #[cfg(feature = "nvapi")]
             Handle::Nvapi(ref mut i2c) => i2c.sleep(),
         }
     }
@@ -591,13 +605,13 @@ impl ddc::DdcHost for Handle {
 impl Ddc for Handle {
     fn capabilities_string(&mut self) -> Result<Vec<u8>, Self::Error> {
         match *self {
-            #[cfg(feature = "has-ddc-i2c")]
+            #[cfg(feature = "ddc-i2c")]
             Handle::I2cDevice(ref mut i2c) => i2c.capabilities_string().map_err(BackendError::I2cDeviceError),
-            #[cfg(feature = "has-ddc-winapi")]
+            #[cfg(feature = "ddc-winapi")]
             Handle::WinApi(ref mut monitor) => monitor.capabilities_string().map_err(BackendError::WinApiError),
-            #[cfg(feature = "has-ddc-macos")]
+            #[cfg(feature = "ddc-macos")]
             Handle::MacOS(ref mut monitor) => monitor.capabilities_string().map_err(BackendError::MacOsError),
-            #[cfg(feature = "has-nvapi")]
+            #[cfg(feature = "nvapi")]
             Handle::Nvapi(ref mut i2c) => i2c.capabilities_string().map_err(BackendError::NvapiError),
         }
         .map_err(Error::CapabilitiesReadError)
@@ -605,13 +619,13 @@ impl Ddc for Handle {
 
     fn get_vcp_feature(&mut self, code: FeatureCode) -> Result<VcpValue, Self::Error> {
         match *self {
-            #[cfg(feature = "has-ddc-i2c")]
+            #[cfg(feature = "ddc-i2c")]
             Handle::I2cDevice(ref mut i2c) => i2c.get_vcp_feature(code).map_err(BackendError::I2cDeviceError),
-            #[cfg(feature = "has-ddc-winapi")]
+            #[cfg(feature = "ddc-winapi")]
             Handle::WinApi(ref mut monitor) => monitor.get_vcp_feature(code).map_err(BackendError::WinApiError),
-            #[cfg(feature = "has-ddc-macos")]
+            #[cfg(feature = "ddc-macos")]
             Handle::MacOS(ref mut monitor) => monitor.get_vcp_feature(code).map_err(BackendError::MacOsError),
-            #[cfg(feature = "has-nvapi")]
+            #[cfg(feature = "nvapi")]
             Handle::Nvapi(ref mut i2c) => i2c.get_vcp_feature(code).map_err(BackendError::NvapiError),
         }
         .map_err(From::from)
@@ -619,13 +633,13 @@ impl Ddc for Handle {
 
     fn set_vcp_feature(&mut self, code: FeatureCode, value: u16) -> Result<(), Self::Error> {
         match *self {
-            #[cfg(feature = "has-ddc-i2c")]
+            #[cfg(feature = "ddc-i2c")]
             Handle::I2cDevice(ref mut i2c) => i2c.set_vcp_feature(code, value).map_err(BackendError::I2cDeviceError),
-            #[cfg(feature = "has-ddc-winapi")]
+            #[cfg(feature = "ddc-winapi")]
             Handle::WinApi(ref mut monitor) => monitor.set_vcp_feature(code, value).map_err(BackendError::WinApiError),
-            #[cfg(feature = "has-ddc-macos")]
+            #[cfg(feature = "ddc-macos")]
             Handle::MacOS(ref mut monitor) => monitor.set_vcp_feature(code, value).map_err(BackendError::MacOsError),
-            #[cfg(feature = "has-nvapi")]
+            #[cfg(feature = "nvapi")]
             Handle::Nvapi(ref mut i2c) => i2c.set_vcp_feature(code, value).map_err(BackendError::NvapiError),
         }
         .map_err(From::from)
@@ -633,13 +647,13 @@ impl Ddc for Handle {
 
     fn save_current_settings(&mut self) -> Result<(), Self::Error> {
         match *self {
-            #[cfg(feature = "has-ddc-i2c")]
+            #[cfg(feature = "ddc-i2c")]
             Handle::I2cDevice(ref mut i2c) => i2c.save_current_settings().map_err(BackendError::I2cDeviceError),
-            #[cfg(feature = "has-ddc-winapi")]
+            #[cfg(feature = "ddc-winapi")]
             Handle::WinApi(ref mut monitor) => monitor.save_current_settings().map_err(BackendError::WinApiError),
-            #[cfg(feature = "has-ddc-macos")]
+            #[cfg(feature = "ddc-macos")]
             Handle::MacOS(ref mut monitor) => monitor.save_current_settings().map_err(BackendError::MacOsError),
-            #[cfg(feature = "has-nvapi")]
+            #[cfg(feature = "nvapi")]
             Handle::Nvapi(ref mut i2c) => i2c.save_current_settings().map_err(BackendError::NvapiError),
         }
         .map_err(From::from)
@@ -647,13 +661,13 @@ impl Ddc for Handle {
 
     fn get_timing_report(&mut self) -> Result<TimingMessage, Self::Error> {
         match *self {
-            #[cfg(feature = "has-ddc-i2c")]
+            #[cfg(feature = "ddc-i2c")]
             Handle::I2cDevice(ref mut i2c) => i2c.get_timing_report().map_err(BackendError::I2cDeviceError),
-            #[cfg(feature = "has-ddc-winapi")]
+            #[cfg(feature = "ddc-winapi")]
             Handle::WinApi(ref mut monitor) => monitor.get_timing_report().map_err(BackendError::WinApiError),
-            #[cfg(feature = "has-ddc-macos")]
+            #[cfg(feature = "ddc-macos")]
             Handle::MacOS(ref mut monitor) => monitor.get_timing_report().map_err(BackendError::MacOsError),
-            #[cfg(feature = "has-nvapi")]
+            #[cfg(feature = "nvapi")]
             Handle::Nvapi(ref mut i2c) => i2c.get_timing_report().map_err(BackendError::NvapiError),
         }
         .map_err(From::from)
@@ -663,17 +677,17 @@ impl Ddc for Handle {
 impl DdcTable for Handle {
     fn table_read(&mut self, code: FeatureCode) -> Result<Vec<u8>, Self::Error> {
         match *self {
-            #[cfg(feature = "has-ddc-i2c")]
+            #[cfg(feature = "ddc-i2c")]
             Handle::I2cDevice(ref mut i2c) => i2c
                 .table_read(code)
                 .map_err(|e| Error::LowLevelError(BackendError::I2cDeviceError(e))),
-            #[cfg(feature = "has-ddc-macos")]
+            #[cfg(feature = "ddc-macos")]
             Handle::MacOS(ref mut i2c) => i2c
                 .table_read(code)
                 .map_err(|e| Error::LowLevelError(BackendError::MacOsError(e))),
-            #[cfg(feature = "has-ddc-winapi")]
+            #[cfg(feature = "ddc-winapi")]
             Handle::WinApi(_) => Err(Error::UnsupportedOp),
-            #[cfg(feature = "has-nvapi")]
+            #[cfg(feature = "nvapi")]
             Handle::Nvapi(ref mut i2c) => i2c
                 .table_read(code)
                 .map_err(|e| Error::LowLevelError(BackendError::NvapiError(e))),
@@ -682,17 +696,17 @@ impl DdcTable for Handle {
 
     fn table_write(&mut self, code: FeatureCode, offset: u16, value: &[u8]) -> Result<(), Self::Error> {
         match *self {
-            #[cfg(feature = "has-ddc-i2c")]
+            #[cfg(feature = "ddc-i2c")]
             Handle::I2cDevice(ref mut i2c) => i2c
                 .table_write(code, offset, value)
                 .map_err(|e| Error::LowLevelError(BackendError::I2cDeviceError(e))),
-            #[cfg(feature = "has-ddc-macos")]
+            #[cfg(feature = "ddc-macos")]
             Handle::MacOS(ref mut i2c) => i2c
                 .table_write(code, offset, value)
                 .map_err(|e| Error::LowLevelError(BackendError::MacOsError(e))),
-            #[cfg(feature = "has-ddc-winapi")]
+            #[cfg(feature = "ddc-winapi")]
             Handle::WinApi(_) => Err(Error::UnsupportedOp),
-            #[cfg(feature = "has-nvapi")]
+            #[cfg(feature = "nvapi")]
             Handle::Nvapi(ref mut i2c) => i2c
                 .table_write(code, offset, value)
                 .map_err(|e| Error::LowLevelError(BackendError::NvapiError(e))),
